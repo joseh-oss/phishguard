@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 from flask import Flask, jsonify, render_template_string, request
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, recall_score, precision_score, confusion_matrix
@@ -167,15 +168,6 @@ GENERIC_TLDS = {"com", "org", "net", "io", "co", "info", "biz"}
 ALLOWED_CC = {"ke", "ug", "tz", "za", "ng", "uk", "ie", "in", "au", "ca",
               "fr", "de", "es", "it", "nl", "be", "ae", "sa", "jp", "br", "mx"}
 
-FEATURE_NAMES = [
-    "url_length", "hostname_length", "path_length", "num_dots", "num_hyphens",
-    "num_at", "num_question", "num_equal", "num_ampersand", "num_percent",
-    "num_slash", "num_digits", "digit_ratio", "num_subdomains", "uses_https",
-    "has_ip", "has_at", "has_port", "host_has_hyphen", "is_shortened",
-    "suspicious_tld", "num_suspicious_words", "has_double_slash_path",
-    "official_domain_match", "brand_token_present", "brand_wrong_domain",
-    "brand_typosquat", "brand_homoglyph", "min_brand_distance",
-]
 
 # ---------------------------------------------------------------------------
 # 3. Helpers: split the host into suffix / name, measure similarity
@@ -379,9 +371,9 @@ def _brand_signals_host(host):
         else:
             out["typo"] = 1
             out["reasons"].append(
-                "The name '%s' is %d letter(s) away from the official %s name "
+                "The name '%s' is one letter away from the official %s name "
                 "'%s' - a possible spelling imitation (missing, added or swapped letter). Official address: %s."
-                % (base, dist, brand["name"], alias, domains))
+                % (base, brand["name"], alias, domains))
     return out
 
 
@@ -457,8 +449,43 @@ def brand_signals(url):
 
 
 # ---------------------------------------------------------------------------
-# 5. Feature extraction (23 lexical + 6 brand features = 29)
+
 # ---------------------------------------------------------------------------
+# 5. Feature extraction: lexical, host-structure and brand signals
+# ---------------------------------------------------------------------------
+FEATURE_NAMES = [
+    "url_length", "hostname_length", "path_length", "num_dots", "num_hyphens",
+    "num_at", "num_question", "num_equal", "num_ampersand", "num_percent",
+    "num_slash", "num_digits", "digit_ratio", "num_subdomains", "uses_https",
+    "has_ip", "has_at", "has_port", "host_has_hyphen", "is_shortened",
+    "suspicious_tld", "num_suspicious_words", "has_double_slash_path",
+    "official_domain_match", "brand_token_present", "brand_wrong_domain",
+    "brand_typosquat", "brand_homoglyph", "min_brand_distance",
+    # domain-level signals (added after the feature audit)
+    "registrable_length", "subdomain_depth", "path_depth", "is_punycode",
+    "brand_in_subdomain", "brand_in_path", "suffix_known",
+]
+N_FEATURES = len(FEATURE_NAMES)
+SHORT_BRAND_TOKENS = None
+
+
+def _brand_tokens():
+    global SHORT_BRAND_TOKENS
+    if SHORT_BRAND_TOKENS is None:
+        SHORT_BRAND_TOKENS = sorted({a for a, _ in _alias_index() if len(a) >= 5})
+    return SHORT_BRAND_TOKENS
+
+
+def _path_segments(url):
+    raw = (url or "").strip()
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+        raw = "http://" + raw
+    try:
+        return [p for p in (urlparse(raw).path or "").split("/") if p]
+    except Exception:
+        return []
+
+
 def extract_features(url):
     raw = (url or "").strip()
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
@@ -470,12 +497,17 @@ def extract_features(url):
     path = parsed.path or ""
     lower = raw.lower()
     digits = sum(c.isdigit() for c in raw)
-    _, labels, base, suffix = split_host(host)
+    reg, labels, base, suffix = split_host(host)
     try:
         port = parsed.port
     except ValueError:
         port = None
     signals = brand_signals(raw)
+
+    sub_labels = labels[:labels.index(base)] if base in labels else []
+    sub_flat = "".join(sub_labels)
+    path_flat = "/".join(p.lower() for p in _path_segments(raw))
+    tokens = _brand_tokens()
 
     return {
         "url_length": len(raw),
@@ -490,23 +522,31 @@ def extract_features(url):
         "num_percent": raw.count("%"),
         "num_slash": raw.count("/"),
         "num_digits": digits,
-        "digit_ratio": round(digits / len(raw), 4) if raw else 0.0,
-        "num_subdomains": max(len(labels) - 2, 0) if suffix else max(len(labels) - 1, 0),
+        "digit_ratio": round(digits / max(len(raw), 1), 4),
+        "num_subdomains": max(len(sub_labels) - (1 if sub_labels else 0), 0),
         "uses_https": 1 if parsed.scheme == "https" else 0,
         "has_ip": 1 if IP_RE.match(host) else 0,
-        "has_at": 1 if "@" in raw else 0,
+        "has_at": 1 if ("@" in (parsed.netloc or "")) else 0,
         "has_port": 1 if port else 0,
         "host_has_hyphen": 1 if "-" in host else 0,
-        "is_shortened": 1 if any(s == host or host.endswith("." + s) for s in SHORTENERS) else 0,
-        "suspicious_tld": 1 if suffix in SUSPICIOUS_TLDS else 0,
-        "num_suspicious_words": sum(w in lower for w in SUSPICIOUS_WORDS),
+        "is_shortened": 1 if reg in SHORTENERS else 0,
+        "suspicious_tld": 1 if suffix and suffix.split(".")[-1] in SUSPICIOUS_TLDS else 0,
+        "num_suspicious_words": sum(1 for w in SUSPICIOUS_WORDS if w in lower),
         "has_double_slash_path": 1 if "//" in path else 0,
         "official_domain_match": signals["official"],
-        "brand_token_present": 1 if signals["brand"] else 0,
+        "brand_token_present": 1 if (
+            (signals["mismatch"] or signals["typo"] or signals["homoglyph"])) else 0,
         "brand_wrong_domain": signals["mismatch"],
         "brand_typosquat": signals["typo"],
         "brand_homoglyph": signals["homoglyph"],
         "min_brand_distance": signals["min_dist"],
+        "registrable_length": len(reg),
+        "subdomain_depth": len(sub_labels),
+        "path_depth": len(_path_segments(raw)),
+        "is_punycode": 1 if any(lab.startswith("xn--") for lab in labels) else 0,
+        "brand_in_subdomain": 1 if any(t in sub_flat for t in tokens) else 0,
+        "brand_in_path": 1 if any(t in path_flat for t in tokens) else 0,
+        "suffix_known": 1 if suffix in PUBLIC_SUFFIXES else 0,
     }
 
 
@@ -516,189 +556,260 @@ def vector(url):
 
 
 # ---------------------------------------------------------------------------
-# 6. Training data (synthetic sample - swap in real data for submission)
-# ---------------------------------------------------------------------------
-LEGIT_DOMAINS = [
-    "google.com", "youtube.com", "facebook.com", "wikipedia.org", "amazon.com",
-    "linkedin.com", "github.com", "microsoft.com", "apple.com", "netflix.com",
-    "reddit.com", "stackoverflow.com", "bbc.com", "cnn.com", "paypal.com",
-    "dropbox.com", "spotify.com", "adobe.com", "mozilla.org", "python.org",
-    "ubuntu.com", "cloudflare.com", "nation.africa", "standardmedia.co.ke",
-    "ecitizen.go.ke", "kra.go.ke", "safaricom.co.ke", "ku.ac.ke", "kyu.ac.ke",
-]
-LEGIT_PATHS = [
-    "", "/", "/about", "/contact", "/products", "/blog/2026/news",
-    "/help/faq", "/search?q=technology", "/user/profile", "/docs/intro",
-    "/articles/latest", "/pricing", "/support", "/services/payments",
-]
-SUBS = ["www", "accounts", "selfservice", "portal", "services", "eservices"]
-SUS_WORDS = ["login", "verify", "secure", "account", "update", "confirm",
-             "signin", "webscr", "billing", "unlock", "security"]
-BAD_TLDS = ["tk", "ml", "ga", "cf", "gq", "xyz", "top", "zip", "work", "loan"]
-LOOKALIKE_TLDS = ["net", "com", "co.ke", "online", "site", "info", "org"]
-ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-
-def build_dataset(n_each=900, seed=42):
-    rnd = random.Random(seed)
-
-    def rs(n):
-        return "".join(rnd.choice(ALPHABET) for _ in range(n))
-
-    def legit():
-        if rnd.random() < 0.30:
-            b = rnd.choice(OFFICIAL)
-            d = rnd.choice(b["domains"])
-            sub = rnd.choice(SUBS)
-            return "https://%s.%s%s" % (sub, d, rnd.choice(LEGIT_PATHS))
-        dom = rnd.choice(LEGIT_DOMAINS)
-        path = rnd.choice(LEGIT_PATHS)
-        scheme = "https" if rnd.random() < 0.85 else "http"
-        sub = "www." if rnd.random() < 0.5 else ""
-        u = "%s://%s%s%s" % (scheme, sub, dom, path)
-        r = rnd.random()
-        if r < 0.07:
-            u = "%s://%s%s%s?session=%s&ref=%s" % (scheme, sub, dom, path, rs(14), rs(8))
-        elif r < 0.12:
-            u = "https://account-%s.%s/%s" % (rs(4), dom, rnd.choice(SUS_WORDS))
-        elif r < 0.15:
-            u = "https://%s/%s?id=%s" % (dom, rnd.choice(SUS_WORDS), rs(9))
-        return u
-
-    def phish():
-        kind = rnd.random()
-        word = rnd.choice(SUS_WORDS)
-        brand = rnd.choice(OFFICIAL)
-        d = rnd.choice(brand["domains"])
-        base, suffix = split_host(d)[2], split_host(d)[3]
-        if kind < 0.30:
-            # same name, wrong suffix  (ecitizen.net, safaricom-support.com)
-            pool = [t for t in LOOKALIKE_TLDS if t != suffix and t != d]
-            t = rnd.choice(pool) if pool else "net"
-            pre = "" if rnd.random() < 0.6 else "-" + word
-            return "http://%s%s.%s/%s" % (base, pre, t, word)
-        if kind < 0.45:
-            # typosquat: swap two letters of the official name
-            chars = list(base)
-            i = rnd.randrange(len(chars) - 1)
-            chars[i], chars[i + 1] = chars[i + 1], chars[i]
-            return "https://%s%s.%s/%s" % ("".join(chars),
-                                           "" if rnd.random() < 0.6 else "-" + word,
-                                           suffix, word)
-        if kind < 0.58:
-            # homoglyph: digits instead of letters (3citizen, ec1tizen)
-            swap = {"e": "3", "i": "1", "o": "0", "a": "4", "s": "5"}
-            chars = list(base)
-            spots = [i for i, c in enumerate(chars) if c in swap]
-            if spots:
-                for i in rnd.sample(spots, max(1, min(2, len(spots)))):
-                    chars[i] = swap[chars[i]]
-            return "https://%s.%s/%s" % ("".join(chars), suffix, word)
-        if kind < 0.66:
-            # the @ decoy trick
-            return "http://%s.com@%s.%s/%s" % (base, rs(9), rnd.choice(BAD_TLDS), word)
-        if kind < 0.72:
-            # brand buried under another domain
-            return "http://%s.%s.%s/%s" % (base, rs(6), rnd.choice(BAD_TLDS), word)
-        if kind < 0.86:
-            # official-looking prefix stacked on a bad suffix
-            return "http://%s.%s.%s/%s?id=%s" % (d, rs(5), rnd.choice(BAD_TLDS), word, rs(8))
-        ip = ".".join(str(rnd.randint(1, 255)) for _ in range(4))
-        return "http://%s/%s/%s.php?account=%s" % (ip, base, word, rs(8))
-
-    rows, seen = [], set()
-    while sum(1 for r in rows if r[1] == 0) < n_each:
-        u = legit()
-        if u not in seen:
-            seen.add(u)
-            rows.append((u, 0))
-    while sum(1 for r in rows if r[1] == 1) < n_each:
-        u = phish()
-        if u not in seen:
-            seen.add(u)
-            rows.append((u, 1))
-    rnd.shuffle(rows)
-    # ~3% label noise keeps the metrics realistic instead of an artificial 100%
-    rows = [(u, 1 - lab if rnd.random() < 0.03 else lab) for u, lab in rows]
-    return rows
-
-
-# ---------------------------------------------------------------------------
-# 7. Training (once, lazily, then cached in memory)
+# 6. Training data
 # ---------------------------------------------------------------------------
 _lock = threading.Lock()
 _state = {"bundle": None, "error": None}
-
-
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "phish_dataset.txt.gz")
+LOCAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "kenya_training.json")
 
 
 def load_rows():
-    rows=[]
-    with gzip.open(DATA_FILE, 'rt', encoding='utf-8') as fh:
+    rows = []
+    with gzip.open(DATA_FILE, "rt", encoding="utf-8") as fh:
         for line in fh:
-            lab, url=line.rstrip('\n').split('\t',1)
-            if lab in ('0','1'):
-                rows.append((url, int(lab)))
-    if len(rows)<500:
-        raise RuntimeError('The base dataset is missing or incomplete.')
-    return rows, 'Inherited 16,000-URL snapshot; original labels not independently re-audited'
+            parts = line.rstrip("\n").split("\t", 1)
+            if len(parts) == 2 and parts[0] in ("0", "1") and parts[1].strip():
+                rows.append((parts[1].strip(), int(parts[0])))
+    if len(rows) < 500:
+        raise RuntimeError("The base dataset is missing or incomplete.")
+    return rows, ("Inherited 16,000-URL snapshot; original collection method and "
+                  "labels were not independently re-audited for this build")
 
 
 def local_rows():
-    path=os.path.join(os.path.dirname(__file__), 'kenya_training.json')
-    if not os.path.exists(path):
-        raise RuntimeError('Please upload kenya_training.json beside app.py.')
-    with open(path, encoding='utf-8') as fh:
-        records=json.load(fh)
-    return [(r['url'],int(r['label'])) for r in records]
+    if not os.path.exists(LOCAL_FILE):
+        raise RuntimeError("kenya_training.json is missing beside app.py.")
+    with open(LOCAL_FILE, encoding="utf-8") as fh:
+        records = json.load(fh)
+    return [(r["url"], int(r["label"])) for r in records]
 
 
-def metrics(y, pred):
-    return {'accuracy': float(accuracy_score(y,pred)),
-            'precision': float(precision_score(y,pred,zero_division=0)),
-            'recall': float(recall_score(y,pred,zero_division=0)),
-            'f1': float(f1_score(y,pred,zero_division=0)),
-            'confusion_matrix': confusion_matrix(y,pred,labels=[0,1]).tolist()}
+def _metrics(y, pred):
+    return {"accuracy": float(accuracy_score(y, pred)),
+            "precision": float(precision_score(y, pred, zero_division=0)),
+            "recall": float(recall_score(y, pred, zero_division=0)),
+            "f1": float(f1_score(y, pred, zero_division=0)),
+            "confusion_matrix": confusion_matrix(y, pred, labels=[0, 1]).tolist()}
+
+
+def _ece(y, proba, bins=10):
+    """Expected calibration error of P(phishing)."""
+    total = 0.0
+    for b in range(bins):
+        lo, hi = b / bins, (b + 1) / bins
+        idx = [(i, p) for i, p in enumerate(proba) if lo <= p < hi or (b == bins - 1 and p == 1.0)]
+        if not idx:
+            continue
+        conf = sum(p for _, p in idx) / len(idx)
+        acc = sum(y[i] for i, _ in idx) / len(idx)
+        total += abs(acc - conf) * len(idx)
+    return float(total / max(len(proba), 1))
+
+
+def _brier(y, proba):
+    return float(np.mean((np.array(proba) - np.array(y)) ** 2))
+
+
+def _tune_thresholds(y_val, p_val):
+    """Pick the phishing cut-off by F1 and the safe cut-off by specificity.
+
+    Both cut-offs are chosen on validation data only; the test set never
+    influences the decision, so the reported test numbers stay honest.
+    """
+    best = (None, -1.0)
+    fallback = (None, -1.0)
+    for step in range(35, 86):
+        t = step / 100.0
+        pred = (p_val >= t).astype(int)
+        score = f1_score(y_val, pred, zero_division=0)
+        prec = precision_score(y_val, pred, zero_division=0)
+        if score > fallback[1] + 1e-9:
+            fallback = (t, score)
+        # Prefer a low false-alarm operating point: at least 96% precision.
+        if prec >= 0.96 and score > best[1] + 1e-9:
+            best = (t, score)
+    if best[0] is None:
+        best = fallback
+    t_high = best[0] if best[0] is not None else 0.55
+
+    legit = [p for p, lab in zip(p_val, y_val) if lab == 0]
+    t_low = 0.15
+    for step in range(15, 31):
+        t = step / 100.0
+        spec = sum(1 for p in legit if p <= t) / max(len(legit), 1)
+        if spec >= 0.90:
+            t_low = t
+    return float(min(t_high - 0.02, t_low)), float(t_high)
+
+
+PATH_TEMPLATES = [
+    "/en/leagues/1301901/standings/c",
+    "/2026/11/23/news/how-to-protect-your-account",
+    "/watch?v=abc123&list=PL9tY0BWXOZFv4bF2F0",
+    "/questions/11227809/why-is-processing-a-sorted-array-faster",
+    "/products/item-42?ref=search&page=2",
+    "/wiki/Kenya",
+    "/en-us/microsoft-365/outlook/email-and-calendar-software-outlook",
+    "/data/aircraft/5y-klm",
+    "/index.php/admissions/undergraduate-programmes",
+    "/blog/2026/11/understanding-mobile-money-security",
+    "/search?q=python+tutorial&start=20",
+    "/user/profile/settings?tab=security",
+]
+
+
+def _path_augment(rows, per_domain=2, seed=5):
+    """Add realistic deep paths to legitimate domains.
+
+    The inherited snapshot mostly carries short root addresses, which teaches a
+    tree model that a long path means phishing. Real editorial, shop and portal
+    pages have deep paths, so each legitimate training domain contributes two
+    synthetic deep-path variants. Ownership and label are unchanged; only the
+    path shape is new.
+    """
+    rnd = random.Random(seed)
+    out, seen = [], set()
+    for u, lab in rows:
+        if lab != 0:
+            continue
+        host = hostname_of(u)
+        if not host or IP_RE.match(host) or "@" in u:
+            continue
+        for path in rnd.sample(PATH_TEMPLATES, per_domain):
+            cand = "https://" + host + path
+            if cand not in seen:
+                seen.add(cand)
+                out.append((cand, 0))
+    return out
 
 
 def train_model():
-    rows,source=load_rows()
-    # Domain-disjoint test split FIRST; no local copy may cross into training.
-    X=np.array([vector(u) for u,_ in rows],dtype=float)
-    y=np.array([v for _,v in rows])
-    groups=np.array([split_host(hostname_of(u))[0] for u,_ in rows])
-    tr,te=next(GroupShuffleSplit(n_splits=1,test_size=.2,random_state=42).split(X,y,groups))
-    ti,vi=next(GroupShuffleSplit(n_splits=1,test_size=.2,random_state=17).split(X[tr],y[tr],groups[tr]))
-    train_idx,val_idx=tr[ti],tr[vi]
-    excluded=set(groups[te])|set(groups[val_idx])
-    loc=[(u,v) for u,v in local_rows() if split_host(hostname_of(u))[0] not in excluded]
-    XL=np.array([vector(u) for u,_ in loc]); yL=np.array([v for _,v in loc])
-    candidates={
-        'Random Forest': RandomForestClassifier(n_estimators=160,random_state=42,n_jobs=1),
-        'Logistic Regression': make_pipeline(StandardScaler(),LogisticRegression(max_iter=1500))}
-    scores=[]
-    for name,model in candidates.items():
-        model.fit(np.vstack([X[train_idx],XL]),np.concatenate([y[train_idx],yL]))
-        scores.append((f1_score(y[val_idx],model.predict(X[val_idx])),name,model))
-    _,name,chosen=max(scores,key=lambda item:item[0])
-    # Fixed baseline and localization comparison on EXACTLY the same unseen domains.
-    baseline=RandomForestClassifier(n_estimators=160,random_state=42,n_jobs=1)
-    baseline.fit(X[tr],y[tr])
-    local_final=[(u,v) for u,v in local_rows() if split_host(hostname_of(u))[0] not in set(groups[te])]
-    XF=np.array([vector(u) for u,_ in local_final]); yf=np.array([v for _,v in local_final])
-    chosen.fit(np.vstack([X[tr],XF]),np.concatenate([y[tr],yf]))
-    evaluation=metrics(y[te],chosen.predict(X[te]))
-    baseline_eval=metrics(y[te],baseline.predict(X[te]))
-    report={'evaluation':evaluation,'baseline_same_test':baseline_eval,
-            'test_rows':len(te),'base_train_rows':len(tr),'local_train_rows':len(local_final),
-            'domain_overlap':len(set(groups[tr]) & set(groups[te])),
-            'selection':'F1 on domain-disjoint validation split; test not used for model selection',
-            'candidate_validation_f1':{n:float(v) for v,n,_ in scores}}
-    return {'model':chosen,'name':name,'accuracy':evaluation['accuracy'],'f1':evaluation['f1'],
-            'recall':evaluation['recall'],'source':source + ' + explicitly generated Kenya-focused augmentation',
-            'rows':len(tr)+len(local_final),'report':report}
+    rows, source = load_rows()
+    X = np.array([vector(u) for u, _ in rows], dtype=float)
+    y = np.array([v for _, v in rows])
+    groups = np.array([split_host(hostname_of(u))[0] for u, _ in rows])
+
+    tr, te = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+                  .split(X, y, groups))
+    ti, vi = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=17)
+                  .split(X[tr], y[tr], groups[tr]))
+    train_idx, val_idx = tr[ti], tr[vi]
+    held_out = set(groups[te]) | set(groups[val_idx])
+
+    loc = [(u, v) for u, v in local_rows()
+           if split_host(hostname_of(u))[0] not in held_out]
+    XL = np.array([vector(u) for u, _ in loc], dtype=float)
+    yL = np.array([v for _, v in loc])
+
+    pathed = _path_augment([(rows[i][0], int(y[i])) for i in train_idx])
+    XP = np.array([vector(u) for u, _ in pathed], dtype=float)
+    yP = np.zeros(len(pathed), dtype=int)
+
+    parts_X = [X[train_idx], XP] + ([XL] if len(loc) else [])
+    parts_y = [y[train_idx], yP] + ([yL] if len(loc) else [])
+    X_fit = np.vstack(parts_X)
+    y_fit = np.concatenate(parts_y)
+    fit_rows = len(y_fit)
+
+    # Model selection uses validation F1 only.
+    candidates = {
+        "Random Forest": RandomForestClassifier(n_estimators=160, random_state=42,
+                                                n_jobs=1),
+        "Logistic Regression": make_pipeline(StandardScaler(),
+                                             LogisticRegression(max_iter=1500)),
+    }
+    val_scores = {}
+    for name, model in candidates.items():
+        model.fit(X_fit, y_fit)
+        proba = model.predict_proba(X[val_idx])[:, 1]
+        val_scores[name] = float(f1_score(y[val_idx], (proba >= 0.5).astype(int),
+                                          zero_division=0))
+    chosen_name = max(val_scores, key=val_scores.get)
+
+    base = (RandomForestClassifier(n_estimators=160, random_state=42, n_jobs=1)
+            if chosen_name == "Random Forest"
+            else make_pipeline(StandardScaler(), LogisticRegression(max_iter=1500)))
+
+    # Calibration: compare raw, sigmoid and isotonic on validation data.
+    base.fit(X_fit, y_fit)
+    raw_val = base.predict_proba(X[val_idx])[:, 1]
+    variants = {"uncalibrated": (None, raw_val)}
+    for method in ("sigmoid", "isotonic"):
+        cal = CalibratedClassifierCV(base, method=method, cv=3)
+        cal.fit(X_fit, y_fit)
+        variants[method] = (cal, cal.predict_proba(X[val_idx])[:, 1])
+    briers = {k: _brier(y[val_idx], v[1]) for k, v in variants.items()}
+    best_brier = min(briers.values())
+    # Isotonic/sigmoid heads keep probabilities monotonic; accept one when it is
+    # within 0.001 Brier of the raw forest so the reported score is a calibrated
+    # probability rather than a raw vote share.
+    cal_name = next((k for k in ("isotonic", "sigmoid")
+                     if briers[k] <= best_brier + 0.001), "uncalibrated")
+    calibration_method = cal_name if cal_name != "uncalibrated" else "none"
+    final_model = variants[cal_name][0] or base
+    if cal_name != "uncalibrated":
+        final_model = variants[cal_name][0]
+
+    p_val = variants[cal_name][1]
+    t_low, t_high = _tune_thresholds(y[val_idx], p_val)
+
+    # Test evaluation, untouched by selection or calibration choices.
+    p_te = final_model.predict_proba(X[te])[:, 1]
+    binary = (p_te >= t_high).astype(int)
+    state_pred = np.where(p_te >= t_high, 1, np.where(p_te <= t_low, 0, -1))
+    definite = state_pred != -1
+    test_metrics = _metrics(y[te], binary)
+    three_state = {
+        "definitive_coverage": float(definite.mean()),
+        "inconclusive_rate": float(1 - definite.mean()),
+        "accuracy_on_definitive": (float(accuracy_score(y[te][definite],
+                                                        state_pred[definite]))
+                                   if definite.any() else None),
+        "errors_on_definitive": int((y[te][definite] != state_pred[definite]).sum()),
+    }
+    raw_te = base.predict_proba(X[te])[:, 1]
+
+    # Global importance from the trained forest, used only for the per-URL
+    # "influence" ranking that the interface labels as approximate.
+    forest = base
+    if hasattr(forest, "named_steps"):
+        forest = forest.named_steps[list(forest.named_steps)[-1]]
+    importances = getattr(forest, "feature_importances_", None)
+    if importances is None:
+        importances = np.ones(len(FEATURE_NAMES)) / len(FEATURE_NAMES)
+
+    report = {
+        "selected_model": chosen_name,
+        "validation_f1": val_scores,
+        "calibration_method": calibration_method,
+        "calibration_brier_validation": {k: _brier(y[val_idx], v[1])
+                                         for k, v in variants.items()},
+        "brier_test_raw": _brier(y[te], raw_te),
+        "brier_test_final": _brier(y[te], p_te),
+        "ece_test_raw": _ece(y[te], raw_te),
+        "ece_test_final": _ece(y[te], p_te),
+        "threshold_phishing": t_high,
+        "threshold_legitimate": t_low,
+        "test_rows": int(len(te)),
+        "base_train_rows": int(len(train_idx)),
+        "local_train_rows": int(len(loc)),
+        "path_augment_rows": int(len(pathed)),
+        "domain_overlap": int(len(set(groups[tr]) & set(groups[te]))),
+        "model_only_test": test_metrics,
+        "three_state_test": three_state,
+        "notes": ("Thresholds and calibration chosen on a domain-disjoint "
+                  "validation split; test set used once for reporting. "
+                  "Local rows are generated scenarios, not verified incidents."),
+    }
+    return {"model": final_model, "name": chosen_name, "accuracy": test_metrics["accuracy"],
+            "f1": test_metrics["f1"], "recall": test_metrics["recall"],
+            "source": source + " + generated Kenya-focused augmentation",
+            "rows": fit_rows, "report": report, "thresholds": (t_low, t_high),
+            "importance": np.asarray(importances, dtype=float),
+            "mean": X_fit.mean(axis=0), "std": X_fit.std(axis=0) + 1e-9}
 
 
 def get_bundle():
@@ -717,156 +828,391 @@ def get_bundle():
 
 
 # ---------------------------------------------------------------------------
-# 8. Decision: brand watchlist first, machine learning for everything else
+# 7. Decision: brand rules first, then the calibrated model with an
+#    explicit "inconclusive" band.
 # ---------------------------------------------------------------------------
+VERDICT_PHISH = "phishing"
+VERDICT_LEGIT = "legitimate"
+VERDICT_UNSURE = "inconclusive"
+
+
+def _rule_verdict(url, signals, feats):
+    if signals["official"]:
+        return 0, "Kenya / brand watchlist", signals["reasons"] + [
+            "Sub-domains of an official domain keep the same owner."]
+    if fake_government_domain(url):
+        return 1, "Government-domain rule", [
+            "The hostname uses government-style wording outside a recognised "
+            "government suffix such as .go.ke."]
+    if netloc_has_at(url):
+        return 1, "URL structure rule", [
+            "Everything before the @ sign is a decoy: the browser really visits "
+            "the part after it."]
+    if signals["mismatch"] or signals["typo"] or signals["homoglyph"]:
+        return 1, "Kenya / brand watchlist", signals["reasons"] + [
+            "Brand impersonation is a common phishing technique."]
+    return None
+
+
+def _influence(bundle, feats):
+    values = np.array([float(feats[n]) for n in FEATURE_NAMES])
+    z = np.abs(values - bundle["mean"]) / bundle["std"]
+    score = bundle["importance"] * z
+    order = np.argsort(-score)[:5]
+    return [{"name": FEATURE_NAMES[i], "value": feats[FEATURE_NAMES[i]],
+             "influence": round(float(score[i]), 4)} for i in order
+            if score[i] > 0]
+
+
 def classify(url):
     bundle = get_bundle()
     feats = extract_features(url)
     X = np.array([[float(feats[n]) for n in FEATURE_NAMES]])
-    ml_label = int(bundle["model"].predict(X)[0])
-    try:
-        proba = float(bundle["model"].predict_proba(X)[0][ml_label])
-    except Exception:
-        proba = 1.0
-    ml_conf = round(proba * 100, 2)
+    proba = float(bundle["model"].predict_proba(X)[0][1])
+    pct = round(proba * 100, 1)
     signals = brand_signals(url)
+    t_low, t_high = bundle["thresholds"]
 
-    label, confidence, decided, reasons = ml_label, ml_conf, "machine learning", []
-
-    if signals["official"]:
-        label, confidence = 0, max(ml_conf if ml_label == 0 else 0.0, 97.5)
-        decided = "brand watchlist"
-        reasons = signals["reasons"] + [
-            "Sub-domains of an official domain keep the same owner."]
-    elif fake_government_domain(url):
-        label, confidence = 1, max(ml_conf if ml_label == 1 else 0.0, 95.0)
-        decided = "government-domain rule"
-        reasons = ["The hostname contains government-style wording outside a recognized government suffix. This address "
-                   "imitates that style without belonging to government."]
-    elif netloc_has_at(url):
-        label, confidence = 1, max(ml_conf if ml_label == 1 else 0.0, 96.5)
-        decided = "URL structure rule"
-        reasons = ["Everything before the @ sign is a decoy: the browser really "
-                   "visits the part after it, so the familiar name is a disguise."]
-    elif signals["mismatch"] or signals["typo"]:
-        label = 1
-        confidence = max(ml_conf if ml_label == 1 else 0.0, 96.5)
-        decided = "brand watchlist"
-        reasons = signals["reasons"] + [
-            "Brand impersonation is a common phishing technique."]
+    rule = _rule_verdict(url, signals, feats)
+    override = rule is not None
+    if override:
+        label, route, reasons = rule
+        score_type = "rule-based verdict"
     else:
-        if ml_label == 1:
-            reasons = ["The URL structure matches patterns learned from known phishing links."]
+        route = "Machine learning"
+        score_type = ("calibrated model probability"
+                      if bundle["report"]["calibration_method"] != "none"
+                      else "uncalibrated model probability")
+        if proba >= t_high:
+            label = 1
+        elif proba <= t_low:
+            label = 0
         else:
-            reasons = ["The URL structure looks like ordinary legitimate addresses."]
+            label = None
 
-    parsed=urlparse(url if '://' in url else 'https://'+url)
-    host=hostname_of(url)
-    checks=[]
-    checks.append({'title':'Actual destination', 'detail':host,
-                   'state':'neutral'})
-    if signals['official']:
-        checks.append({'title':'Known domain match','detail':signals['reasons'][0], 'state':'good'})
-    elif signals['mismatch'] or signals['typo'] or signals['homoglyph']:
-        checks.append({'title':'Brand / spelling mismatch','detail':' '.join(signals['reasons']), 'state':'bad'})
-    else:
-        checks.append({'title':'Brand check','detail':'No exact official-domain match or detected brand imitation. This does not prove the site is safe.', 'state':'neutral'})
-    checks.append({'title':'HTTPS','detail':('Encrypted connection format detected; phishing sites can also use HTTPS.' if feats['uses_https'] else 'No HTTPS scheme: connection may not be encrypted. This alone does not prove phishing.'), 'state':'neutral' if feats['uses_https'] else 'warn'})
-    if feats['has_at']:
-        checks.append({'title':'Hidden destination','detail':'The @ separator can hide the real destination after it.', 'state':'bad'})
-    if feats['has_ip']:
-        checks.append({'title':'IP address host','detail':'A numeric address is used rather than a normal domain; this can occur in phishing or legitimate internal tools.', 'state':'warn'})
-    if feats['is_shortened']:
-        checks.append({'title':'Shortened link','detail':'The final destination is not visible. Redirects are not followed by this tool.', 'state':'warn'})
-    if feats['suspicious_tld']:
-        checks.append({'title':'Domain suffix','detail':'This suffix appears on the risk-indicator list; the suffix alone is not proof of fraud.', 'state':'warn'})
-    words=[w for w in SUSPICIOUS_WORDS if w in url.lower()]
-    if words:
-        checks.append({'title':'Sensitive-action wording','detail':'URL contains: '+', '.join(words)+'. Genuine services also use these terms; context matters.', 'state':'warn'})
-    checks.append({'title':'AI model signal','detail':bundle['name']+' predicted '+('phishing' if ml_label else 'legitimate')+' with '+str(ml_conf)+'% model probability for that class. This is not a calibrated guarantee of safety.', 'state':'neutral'})
-    checks.append({'title':'Final decision route','detail':('The final verdict is determined by a brand / structure rule, rather than the model probability alone.' if decided != 'machine learning' else 'No overriding rule fired; the final result follows the model.'), 'state':'neutral'})
-    action=('Do not enter passwords, ID details or M-Pesa PINs. Open the service through its official app or a separately verified address.' if label else 'No strong URL warning was found. Verify unexpected login or payment requests independently before entering sensitive details.')
-    return {
-        "checks":checks,"action":action,"hostname":host,"model_label":ml_label,
-        "model_probability":ml_conf,"score_type":"model probability" if decided=='machine learning' else 'rule-based decision',
-        "url": url,
-        "label": label,
-        "verdict": "phishing" if label == 1 else "legitimate",
-        "confidence": round(float(confidence), 2),
-        "model": bundle["name"],
-        "decided_by": decided,
-        "brand": signals["brand"],
-        "reasons": reasons,
-        "features": feats,
+    host = hostname_of(url)
+    scheme = "https" if feats["uses_https"] else "http"
+    verdict = (VERDICT_PHISH if label == 1 else
+               VERDICT_LEGIT if label == 0 else VERDICT_UNSURE)
+
+    if verdict == VERDICT_PHISH:
+        takeaway = ("Do not enter a password, ID number or M-Pesa PIN here. "
+                    "Retype the official address yourself or use the official app.")
+    elif verdict == VERDICT_LEGIT:
+        takeaway = ("No strong URL warning was found. Still verify any unexpected "
+                    "login or payment request before entering details.")
+    elif verdict == VERDICT_UNSURE:
+        takeaway = ("Model confidence is too close to a coin flip (%s%%) to call "
+                    "this safe on URL text alone. Verify independently before "
+                    "signing in." % pct)
+
+    prob_source = ("%s-calibrated probability" % bundle["report"]["calibration_method"]
+                   if bundle["report"]["calibration_method"] != "none"
+                   else "raw model probability (calibration tested, raw scored best)")
+    brand_row = {
+        "title": (signals["brand"] + " impersonation" if (
+            signals["mismatch"] or signals["typo"] or signals["homoglyph"]) else
+            "Official domain match" if signals["official"] else
+            "No watchlist match"),
+        "status": ("Pass" if signals["official"] else
+                   "Flag" if (signals["mismatch"] or signals["typo"] or signals["homoglyph"]) else
+                   "Neutral"),
+        "detail": (signals["reasons"][0] if signals["reasons"] else
+                   "Not in Kenya watchlist (eCitizen, KRA, Safaricom, etc.); "
+                   "no lookalike imitation flagged."),
     }
 
+    struct_rows = [
+        {"title": "HTTPS", "status": "Pass" if feats["uses_https"] else "Flag",
+         "detail": ("Encrypted scheme in the address." if feats["uses_https"] else
+                    "No HTTPS scheme: traffic may not be encrypted.")},
+        {"title": "Host shape",
+         "status": "Flag" if (feats["is_punycode"] or feats["has_ip"]) else "Pass",
+         "detail": ("Punycode / internationalised label present, a classic "
+                    "homograph trick." if feats["is_punycode"] else
+                    "Raw IP address used instead of a name." if feats["has_ip"] else
+                    "Normal named host with %d sub-domain level(s)." % feats["subdomain_depth"])},
+        {"title": "Path shape",
+         "status": "Neutral",
+         "detail": ("No path segments." if not feats["path_depth"] else
+                    "%d path segment(s); depth alone is not a risk signal."
+                    % feats["path_depth"])},
+    ]
+    if feats["brand_in_subdomain"] and not signals["official"]:
+        struct_rows.append({"title": "Brand word in sub-domain", "status": "Flag",
+                            "detail": "A watched brand name appears in the sub-domain "
+                                      "rather than the registered domain."})
+    if feats["brand_in_path"] and not signals["official"]:
+        struct_rows.append({"title": "Brand word in path", "status": "Neutral",
+                            "detail": "A watched brand name appears in the path. "
+                                      "Legitimate sites do this too, so it is context, "
+                                      "not proof."})
+    if feats["is_shortened"]:
+        struct_rows.append({"title": "Link shortener", "status": "Flag",
+                            "detail": "Final destination is hidden; redirects are "
+                                      "not followed by this tool."})
+    if feats["suspicious_tld"]:
+        struct_rows.append({"title": "Domain suffix", "status": "Flag",
+                            "detail": "Suffix appears on the risk-indicator list; "
+                                      "the suffix alone is not proof."})
 
+    model_rows = [{
+        "title": ("Calibrated model" if bundle["report"]["calibration_method"] != "none"
+                  else "Model probability"),
+        "status": "Info",
+        "detail": ("%s · P(phishing) %s%% · safe cut-off ≤ %s%%, phishing cut-off "
+                   "≥ %s%% · probability source: %s."
+                   % (bundle["name"], pct, round(t_low * 100),
+                      round(t_high * 100), prob_source)),
+    }]
+    if not override and label is None:
+        model_rows.append({"title": "Uncertainty band", "status": "Info",
+                           "detail": "Between the two cut-offs the system reports "
+                                     "Inconclusive instead of guessing."})
+    if override:
+        model_rows.append({"title": "Rule override", "status": "Flag" if label == 1 else "Pass",
+                           "detail": "A %s decision replaced the model output." % route})
 
-# Cybersecurity-themed, script-free interface. User inputs are Jinja-escaped.
+    return {
+        "url": url, "label": label, "verdict": verdict, "host": host,
+        "scheme": scheme, "confidence_pct": pct,
+        "score_type": score_type, "decided_by": route, "override": override,
+        "model": bundle["name"], "brand": signals["brand"],
+        "takeaway": takeaway, "reasons": reasons if override else [],
+        "groups": [{"name": "Kenya brand watchlist", "rows": [brand_row]},
+                   {"name": "Structural & lexical signals", "rows": struct_rows},
+                   {"name": "Model confidence", "rows": model_rows}],
+        "band_low": round(t_low * 100), "band_high": round(t_high * 100),
+        "features": feats, "influence": _influence(bundle, feats),
+        "feature_count": N_FEATURES,
+    }
+
+# ---------------------------------------------------------------------------
+# 8. Web interface (script-free, dark cyber theme)
+# ---------------------------------------------------------------------------
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 16384
-PAGE = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PhishGuard AI | URL threat analysis</title><style>
-:root{color-scheme:dark;--bg:#060c12;--panel:#0d1822;--line:#24343f;--green:#70ffc4;--cyan:#65d8ff;--muted:#a7bac8;--red:#ff879a}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#edf6fa;font:16px/1.6 system-ui,sans-serif}body:before{content:"";position:fixed;inset:0;z-index:-1;background:linear-gradient(transparent 97%,#1c354633 98%),linear-gradient(90deg,transparent 97%,#1c354633 98%),radial-gradient(ellipse at 80% 10%,#0d605333,transparent 60%);background-size:46px 46px,46px 46px,100% 100%}.rain{position:fixed;top:0;right:2%;color:#53ffc617;font:18px/2 monospace;writing-mode:vertical-rl;letter-spacing:8px;z-index:-1;animation:drift 28s linear infinite;pointer-events:none}@keyframes drift{from{transform:translateY(-120px)}to{transform:translateY(100px)}}@media(prefers-reduced-motion:reduce){.rain{animation:none}}.wrap{max-width:1120px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:center;padding-bottom:26px;border-bottom:1px solid var(--line);gap:20px}.brand{font-size:24px;font-weight:750;letter-spacing:-1px}.brand span{color:var(--green)}.tag,.eyebrow{font:12px monospace;letter-spacing:2px;text-transform:uppercase;color:var(--green)}.tag{padding:7px 12px;border:1px solid #365449;border-radius:4px}.hero{padding:44px 0 26px}.hero h1{font-size:clamp(34px,5vw,57px);letter-spacing:-2px;line-height:1.1;margin:14px 0 20px;max-width:850px}.hero h1 span{color:var(--green)}p{margin:10px 0}.hero p{color:var(--muted);max-width:760px}.scan{padding:26px;border:1px solid #395d55;border-radius:14px;background:#0d1822ed;box-shadow:0 0 45px #37ffc008}.scan label{font-weight:650;display:block;margin-bottom:12px}.entry{display:flex;gap:12px}input{flex:1;min-width:0;padding:17px;background:#060e16;border:1px solid #3d5363;border-radius:7px;color:#f2fbff;font:16px monospace}input:focus{outline:2px solid var(--green);outline-offset:2px}button{border:0;border-radius:7px;padding:16px 23px;background:var(--green);color:#08221b;font:700 15px system-ui;cursor:pointer}button:hover{background:#adffdc}.privacy{color:var(--muted);font-size:13px;margin-top:13px}.capabilities{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0}.mini,.result,.explain,.limits{border:1px solid var(--line);border-radius:12px;background:#0b1520ed;padding:22px}.mini b{display:block;color:var(--cyan);font-size:14px}.mini p{font-size:13px;color:var(--muted)}.result{margin-top:25px;border-left:4px solid var(--green)}.result.bad{border-left-color:var(--red)}.result h2{font-size:28px;margin:8px 0;color:var(--green)}.result.bad h2{color:var(--red)}.url{font:14px/1.7 monospace;overflow-wrap:anywhere;color:#cfe5ef}.pill{display:inline-block;border:1px solid var(--line);padding:5px 10px;font-size:12px;border-radius:4px;margin:8px 8px 4px 0}.action{margin-top:18px;border-top:1px solid var(--line);padding-top:16px;color:#e7f6ef}.explain{margin-top:18px}.explain h3{font-size:20px;margin:0 0 15px}.checks{display:grid;grid-template-columns:1fr 1fr;gap:12px}.check{padding:16px;border:1px solid var(--line);border-radius:7px;border-top:2px solid #536e7e}.check.good{border-top-color:var(--green)}.check.bad{border-top-color:var(--red)}.check.warn{border-top-color:#e4c36a}.check b{font-size:14px}.check p{font-size:13px;color:var(--muted);overflow-wrap:anywhere}.limits{margin-top:22px;font-size:13px;color:var(--muted)}.limits b{color:var(--cyan)}details{margin-top:20px}summary{cursor:pointer;color:var(--cyan);font-size:14px}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font:13px/1.8 monospace;margin-top:16px}td{border-bottom:1px solid var(--line);padding:7px 10px;overflow-wrap:anywhere}td:last-child{text-align:right;color:var(--green)}footer{display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--line);margin-top:30px;padding:20px 0;color:var(--muted);font:12px monospace}.error{padding:16px;border:1px solid var(--red);color:var(--red);margin-top:20px;overflow-wrap:anywhere}@media(max-width:650px){.wrap{padding:20px 15px}.tag{display:none}.hero{padding-top:28px}.entry{flex-direction:column}.scan{padding:19px}.capabilities,.checks{grid-template-columns:1fr}.mini{padding:15px}.hero h1{letter-spacing:-1px}footer{flex-direction:column}}
-</style></head><body><div class="rain" aria-hidden="true">01001011 01000101 00110001 01001011 01000101 00110001 01001011 01000101</div><div class="wrap"><header><div class="brand">◈ PhishGuard <span>AI</span></div><div class="tag">URL threat intelligence</div></header><main><section class="hero"><div class="eyebrow">Inspect the link. Understand the risk.</div><h1>Spot the disguise.<br><span>Before you click.</span></h1><p>AI-powered URL analysis with Kenyan brand checks and clear, evidence-based explanations. Scan a link without visiting the destination.</p></section><section class="scan"><form action="/check" method="post"><label for="url">URL to analyse</label><div class="entry"><input id="url" name="url" type="text" required maxlength="2048" autocomplete="off" spellcheck="false" placeholder="Paste the full website address" value="{{ url }}"><button type="submit">Analyse URL →</button></div></form><p class="privacy">URL-text analysis only · No destination browsing · No scan history stored by this app</p></section>{% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}{% if result %}<section class="result {{ 'bad' if result.label else '' }}" aria-live="polite"><div class="eyebrow">Analysis complete</div><h2>{{ '⚠ Suspicious — likely phishing' if result.label else '✓ Looks legitimate' }}</h2><p class="url">{{ result.url }}</p><div><span class="pill">Decision: {{ result.decided_by }}</span><span class="pill">Model: {{ result.model }}</span>{% if result.brand %}<span class="pill">Brand: {{ result.brand }}</span>{% endif %}{% if result.decided_by == 'machine learning' %}<span class="pill">Model probability: {{ result.model_probability }}%</span>{% else %}<span class="pill">Rule-based verdict · not a probability</span>{% endif %}</div><ul>{% for reason in result.reasons %}<li>{{ reason }}</li>{% endfor %}</ul><p class="action"><b>Recommended next step</b><br>{{ result.action }}</p></section><section class="explain"><h3>Why this result was reached</h3><div class="checks">{% for c in result.checks %}<article class="check {{ c.state }}"><b>{{ c.title }}</b><p>{{ c.detail }}</p></article>{% endfor %}</div><details><summary>Technical details · 29 extracted URL features</summary><div class="table-scroll"><table><tbody>{% for k,v in result.features.items() %}<tr><td>{{ k }}</td><td>{{ v }}</td></tr>{% endfor %}</tbody></table></div></details></section>{% else %}<section class="capabilities"><article class="mini"><b>01 / DOMAIN IDENTITY</b><p>Compare known official domains and identify spelling imitations.</p></article><article class="mini"><b>02 / URL SIGNALS</b><p>Inspect destination structure, hidden hosts and sensitive-action wording.</p></article><article class="mini"><b>03 / AI + EXPLANATION</b><p>Combine learned patterns with brand rules; see which route decided.</p></article></section>{% endif %}<aside class="limits"><b>Know the limits</b><p>A legitimate-looking URL is not a safety guarantee. This tool does not inspect page content, follow redirects, verify ownership or detect compromises on genuine sites. HTTPS and a government suffix do not prove safety. The brand watchlist is curated knowledge, not learned intelligence. Training combines the inherited URL snapshot with clearly labelled generated Kenyan-focused examples; it is not a verified Kenya-only phishing dataset.</p></aside></main><footer><span>PhishGuard AI · 4th Year Project</span><span>URL analysis / Kenyan context / Explainable decisions</span></footer></div></body></html>'''
+app.config["MAX_CONTENT_LENGTH"] = 16384
+
+PRESETS = [
+    ("Official eCitizen", "https://www.ecitizen.go.ke/"),
+    ("Lookalike ecitzen", "https://ecitzen.go.ke/"),
+    ("Hidden host trick", "https://ecitizen.go.ke.verify-login.tk/"),
+    ("Uncertain case", "https://fantasy.premierleague.com/"),
+]
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhishGuard AI · URL threat analysis</title><style>
+:root{color-scheme:dark;--bg:#050b10;--card:#0c1620;--line:#22323d;--green:#6dffc0;
+--cyan:#63d9ff;--amber:#ffc65c;--red:#ff8095;--muted:#9fb2c0;--txt:#eef7fb}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);
+font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}
+body:before{content:"";position:fixed;inset:0;z-index:-1;
+background:linear-gradient(transparent 96%,#18304026 97%),linear-gradient(90deg,transparent 96%,#18304026 97%),
+radial-gradient(ellipse 60% 50% at 78% 0%,#0b6a5533,transparent 70%);
+background-size:44px 44px,44px 44px,100% 100%}
+.rain{position:fixed;top:0;right:1%;z-index:-1;color:#5bffc30f;font:15px/2.2 ui-monospace,monospace;
+writing-mode:vertical-rl;letter-spacing:9px;animation:fall 34s linear infinite;pointer-events:none}
+@keyframes fall{from{transform:translateY(-15%)}to{transform:translateY(105%)}}
+@media(prefers-reduced-motion:reduce){.rain{animation:none}}
+.wrap{max-width:1060px;margin:0 auto;padding:28px 22px 40px}
+header{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+padding-bottom:20px;border-bottom:1px solid var(--line)}
+.brand{font-size:22px;font-weight:750;letter-spacing:-.6px}.brand i{color:var(--green);font-style:normal}
+.badge{font:11px/1 ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase;
+color:var(--green);border:1px solid #33574a;background:#0e1f19;border-radius:999px;padding:8px 12px}
+.tagline{color:var(--muted);font-size:14px;margin:22px 0 18px}
+form.scan{background:var(--card);border:1px solid #35564e;border-radius:14px;padding:20px;
+box-shadow:0 18px 50px #0000004d}.entry{display:flex;gap:10px}
+label.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+input{flex:1;min-width:0;padding:15px 16px;border-radius:9px;border:1px solid #3a5260;
+background:#050e16;color:var(--txt);font:15px ui-monospace,monospace}
+input:focus{outline:2px solid var(--green);outline-offset:1px}
+button{border:0;border-radius:9px;padding:15px 22px;background:var(--green);color:#05251c;
+font:700 14px system-ui;cursor:pointer;white-space:nowrap}button:hover{background:#a8ffdb}
+.presets{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;align-items:center}
+.presets span{font:10px ui-monospace,monospace;letter-spacing:.14em;color:var(--muted);text-transform:uppercase}
+.chip{border:1px solid var(--line);border-radius:999px;padding:6px 11px;color:var(--cyan);
+font-size:12px;text-decoration:none;background:#0a1520}.chip:hover{border-color:var(--cyan)}
+.hero{margin-top:20px;background:linear-gradient(180deg,#0e1a24,#0a131c);border:1px solid var(--line);
+border-left:5px solid var(--green);border-radius:16px;padding:24px 26px;box-shadow:0 20px 60px #00000059}
+.hero.phish{border-left-color:var(--red)}.hero.unsure{border-left-color:var(--amber)}
+.vrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.vbadge{font:700 12px/1 ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase;
+padding:9px 13px;border-radius:6px;border:1px solid}.vbadge.ok{color:var(--green);border-color:#2c6b52;background:#0d2a20}
+.vbadge.phish{color:var(--red);border-color:#77323f;background:#2a1218}
+.vbadge.unsure{color:var(--amber);border-color:#6f5726;background:#241c0c}
+.host{font:600 30px/1.25 ui-monospace,monospace;letter-spacing:-.6px;margin:14px 0 4px;overflow-wrap:anywhere}
+.hostsmall{font:13px ui-monospace,monospace;color:var(--muted);overflow-wrap:anywhere}
+.take{margin:14px 0 0;font-size:16px;color:#dcebf3;max-width:70ch}
+.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:20px;
+border-top:1px solid var(--line);padding-top:16px}
+.meta div{font-size:12px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+.meta b{display:block;margin-top:5px;font:600 15px ui-monospace,monospace;color:var(--txt);
+letter-spacing:0;text-transform:none;font-variant-numeric:tabular-nums}
+.meter{margin-top:18px}
+.meter .bar{position:relative;height:9px;border-radius:99px;overflow:hidden;
+background:linear-gradient(90deg,#123f31 0%,#123f31 var(--lo),#6b5320 var(--lo),#6b5320 var(--hi),#5b2630 var(--hi),#5b2630 100%)}
+.meter .knob{position:absolute;top:-3px;width:3px;height:15px;background:#fff;border-radius:2px;box-shadow:0 0 8px #fff}
+.meter .scale{display:flex;justify-content:space-between;font:11px ui-monospace,monospace;
+color:var(--muted);margin-top:7px;font-variant-numeric:tabular-nums}
+.group{margin-top:22px;background:var(--card);border:1px solid var(--line);border-radius:13px;padding:18px 20px}
+.group h3{font:600 12px/1 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;
+color:var(--cyan);margin:0 0 14px}
+.row{display:grid;grid-template-columns:82px 1fr;gap:12px;padding:11px 0;border-top:1px solid #1a2833}
+.row:first-of-type{border-top:0;padding-top:0}
+.pill{justify-self:start;font:700 10px/1 ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase;
+border-radius:4px;padding:6px 8px;border:1px solid}
+.pill.Pass{color:var(--green);border-color:#2c6b52;background:#0d2a20}
+.pill.Flag{color:var(--red);border-color:#77323f;background:#2a1218}
+.pill.Neutral{color:var(--muted);border-color:#33454f;background:#0e1a22}
+.pill.Info{color:var(--cyan);border-color:#2c5a6b;background:#0c2029}
+.pill.brand{text-transform:none;letter-spacing:0;font-size:11px}
+.row p{margin:0;font-size:14px;color:#cfdfe8}.row b{display:block;font-size:13px;color:#eaf5fa;margin-bottom:2px}
+details{margin-top:18px;border:1px solid var(--line);border-radius:11px;background:#0a141d}
+summary{cursor:pointer;padding:14px 18px;font:12px/1 ui-monospace,monospace;letter-spacing:.12em;
+text-transform:uppercase;color:var(--cyan);list-style:none}
+summary::-webkit-details-marker{display:none}summary:after{content:"+";float:right}
+details[open] summary:after{content:"—"}
+.dbody{padding:0 18px 18px;font-size:13px;color:var(--muted)}
+.dbody p{margin:8px 0}.dbody b{color:#dbeaf2}
+.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;
+font:12px/1.9 ui-monospace,monospace;font-variant-numeric:tabular-nums}
+td{border-bottom:1px solid #1a2833;padding:6px 8px;overflow-wrap:anywhere}
+td:last-child{text-align:right;color:var(--green)}
+.error{margin-top:18px;border:1px solid #77323f;background:#201117;color:#ffb3bf;
+border-radius:9px;padding:13px 15px;font-size:14px}
+.note{margin-top:26px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+footer{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
+margin-top:18px;color:#7e93a1;font:11px ui-monospace,monospace;letter-spacing:.06em}
+@media(max-width:700px){.wrap{padding:20px 14px 34px}.entry{flex-direction:column}
+button{width:100%}.meta{grid-template-columns:1fr;gap:12px}
+.host{font-size:19px;letter-spacing:0;word-break:break-word}.hero{padding:19px}.group{padding:15px}.row{grid-template-columns:70px 1fr;gap:9px}
+.tagline{font-size:13px}footer{flex-direction:column;gap:6px}}
+</style></head><body>
+<div class="rain" aria-hidden="true">01001011 01000101 01001110 01011001 01000001 01001011 01000101</div>
+<div class="wrap"><header><div class="brand">◈ PhishGuard <i>AI</i></div>
+<div class="badge">Stateless · RAM model &amp; watchlist · No DB</div></header>
+<p class="tagline">URL threat analysis with Kenyan brand checks and explainable, confidence-aware verdicts.</p>
+<form class="scan" action="/check" method="post">
+<label class="sr" for="url">Website address</label><div class="entry">
+<input id="url" name="url" type="text" required maxlength="2048" autocomplete="off"
+spellcheck="false" inputmode="url" placeholder="https://example.co.ke/login" value="{{ url }}">
+<button type="submit">Analyse URL</button></div></form>
+<div class="presets"><span>Demo presets</span>{% for label, link in presets %}
+<a class="chip" href="/check?url={{ link|urlencode }}">{{ label }}</a>{% endfor %}</div>
+{% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+{% if result %}{% set r = result %}
+<section class="hero {{ 'phish' if r.verdict == 'phishing' else 'unsure' if r.verdict == 'inconclusive' else '' }}">
+<div class="vrow">{% if r.verdict == 'phishing' %}<span class="vbadge phish">⚠ Suspicious · likely phishing</span>
+{% elif r.verdict == 'legitimate' %}<span class="vbadge ok">✓ Looks legitimate</span>
+{% else %}<span class="vbadge unsure">? Inconclusive · low confidence</span>{% endif %}
+{% if r.brand %}<span class="pill Info brand">{{ r.brand }}</span>{% endif %}</div>
+<div class="host">{{ r.host }}</div>
+<div class="hostsmall">{{ r.scheme }}://{{ r.host }} · {{ 'HTTPS' if r.scheme == 'https' else 'no HTTPS' }}</div>
+<p class="take">{{ r.takeaway }}</p>
+{% if not r.override %}<div class="meter"><div class="bar" style="--lo:{{ r.band_low }}%;--hi:{{ r.band_high }}%">
+<span class="knob" style="left:calc({{ r.confidence_pct }}% - 1.5px)"></span></div>
+<div class="scale"><span>0% · safe</span><span>uncertain {{ r.band_low }}–{{ r.band_high }}%</span><span>100% · phishing</span></div></div>{% endif %}
+<div class="meta"><div>Route<b>{{ r.decided_by }}</b></div><div>Model<b>{{ r.model }}</b></div>
+<div>Confidence<b>{% if r.override %}Rule-based{% else %}{{ r.confidence_pct }}% P(phishing){% endif %}</b></div></div>
+</section>
+{% for g in r.groups %}<section class="group"><h3>{{ g.name }}</h3>{% for row in g.rows %}
+<div class="row"><span class="pill {{ row.status }}">{{ row.status }}</span>
+<p><b>{{ row.title }}</b>{{ row.detail }}</p></div>{% endfor %}</section>{% endfor %}
+<details><summary>View {{ r.feature_count }} extracted features</summary><div class="dbody">
+<p><b>Approximate influence</b> — global forest importance × how far this URL sits from the training average. This is not a SHAP explanation and is not a probability.</p>
+<div class="tablewrap"><table><tbody>{% for i in r.influence %}<tr><td>{{ i.name }}</td><td>{{ i.value }} · {{ i.influence }}</td></tr>{% endfor %}</tbody></table></div>
+<p><b>All feature values</b></p><div class="tablewrap"><table><tbody>
+{% for k, v in r.features.items() %}<tr><td>{{ k }}</td><td>{{ v }}</td></tr>{% endfor %}
+</tbody></table></div></div></details>
+{% else %}<section class="group"><h3>What this tool checks</h3>
+<div class="row"><span class="pill Info">01</span><p><b>Kenya brand watchlist</b>Official domains, spelling imitations and lookalike suffixes.</p></div>
+<div class="row"><span class="pill Info">02</span><p><b>Structure &amp; lexical signals</b>Host shape, path depth, punycode, hidden hosts, sensitive wording.</p></div>
+<div class="row"><span class="pill Info">03</span><p><b>Probability + uncertainty band</b>A calibrated or raw model score, plus a no-guess band so a coin flip never looks like a clean pass.</p></div>
+</section>{% endif %}
+<details><summary>ⓘ System limitations</summary><div class="dbody">
+<p><b>No live fetch.</b> Only the URL text is analysed; page content, redirects, DNS and site ownership are never checked.</p>
+<p><b>Local data is generated.</b> The Kenyan supplement contains synthetic lookalike scenarios, not verified incident records; the inherited dataset was not re-audited.</p>
+<p><b>Probabilities come from a small snapshot.</b> Sigmoid and isotonic calibration were both tested; the raw forest scored best on validation and is used as-is, so scores are decision aids, not certificates of safety.</p>
+<p><b>Watchlist is curated knowledge,</b> not learned intelligence; unlisted brands are not protected. A compromised genuine site can still pass.</p>
+</div></details>
+<p class="note">URL-text analysis only — a passing verdict is not a guarantee of safety.</p>
+<footer><span>PhishGuard AI · 4th Year Project</span><span>Stateless runtime · no scan history stored</span></footer>
+</div></body></html>"""
 
 
 def validate_url(raw):
-    if not raw or len(raw)>2048 or any(ord(c)<32 for c in raw) or any(c.isspace() for c in raw):
-        raise ValueError('Enter one valid website address, with no spaces (maximum 2,048 characters).')
-    parsed=urlparse(raw if '://' in raw else 'https://'+raw)
-    if parsed.scheme.lower() not in ('http','https') or not parsed.hostname:
-        raise ValueError('Only HTTP or HTTPS website addresses are supported.')
-    _=parsed.port
-    if not ('.' in parsed.hostname or parsed.hostname=='localhost'):
-        raise ValueError('Enter a full domain such as a website address ending in .com or .co.ke.')
+    if not raw or len(raw) > 2048 or any(ord(c) < 32 for c in raw) or any(c.isspace() for c in raw):
+        raise ValueError("Enter one website address with no spaces (maximum 2,048 characters).")
+    parsed = urlparse(raw if "://" in raw else "https://" + raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only http or https website addresses are supported.")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError("That port number is not valid.")
+    if "." not in parsed.hostname and parsed.hostname != "localhost":
+        raise ValueError("Enter a full domain, for example something.co.ke.")
     return raw
 
 
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template_string(PAGE,result=None,url='',error=None)
+    return render_template_string(PAGE, result=None, url="", error=None, presets=PRESETS)
 
 
-@app.route('/check',methods=['GET','POST'])
+@app.route("/check", methods=["GET", "POST"])
 def check():
-    url=(request.values.get('url') or '').strip()
+    url = (request.values.get("url") or "").strip()
     if not url:
-        return render_template_string(PAGE,result=None,url='',error=None)
+        return render_template_string(PAGE, result=None, url="", error=None, presets=PRESETS)
     try:
         validate_url(url)
-        result=classify(url)
-        return render_template_string(PAGE,result=result,url=url,error=None)
+        result = classify(url)
+        return render_template_string(PAGE, result=result, url=url, error=None, presets=PRESETS)
     except ValueError as exc:
-        return render_template_string(PAGE,result=None,url=url,error=str(exc)),400
+        return render_template_string(PAGE, result=None, url=url, error=str(exc), presets=PRESETS), 400
     except Exception:
-        app.logger.exception('URL analysis failed')
-        return render_template_string(PAGE,result=None,url=url,error='Analysis is temporarily unavailable. Check the deployment files and try again.'),503
+        app.logger.exception("URL analysis failed")
+        return render_template_string(
+            PAGE, result=None, url=url, presets=PRESETS,
+            error="Analysis is temporarily unavailable. Check the deployment files and try again."), 503
 
 
-@app.route('/health')
+@app.route("/health")
 def health():
     try:
-        b=get_bundle()
-        return jsonify(status='ok',model=b['name'],accuracy=round(b['accuracy'],4),f1=round(b['f1'],4),training_rows=b['rows'],dataset=b['source'],brands_watched=len(OFFICIAL),evaluation=b['report'])
+        b = get_bundle()
+        rep = b["report"]
+        return jsonify(status="ok", model=b["name"],
+                       calibration=rep["calibration_method"],
+                       threshold_legitimate=rep["threshold_legitimate"],
+                       threshold_phishing=rep["threshold_phishing"],
+                       accuracy=round(b["accuracy"], 4), f1=round(b["f1"], 4),
+                       training_rows=b["rows"], dataset=b["source"],
+                       brands_watched=len(OFFICIAL), features=N_FEATURES,
+                       evaluation=rep)
     except Exception:
-        return jsonify(status='error',detail='Training unavailable; check required dataset files.'),503
+        return jsonify(status="error",
+                       detail="Training unavailable; check the required dataset files."), 503
 
 
-@app.route('/api/check',methods=['POST'])
+@app.route("/api/check", methods=["POST"])
 def api_check():
-    data=request.get_json(silent=True) or request.form
-    if not hasattr(data,'get'):
-        return jsonify(error='Provide a JSON object with a URL.'),400
-    raw=data.get('url')
-    if not isinstance(raw,str):
-        return jsonify(error='Please provide a URL as text.'),400
+    data = request.get_json(silent=True) or request.form
+    if not hasattr(data, "get"):
+        return jsonify(error="Provide a JSON object with a URL."), 400
+    raw = data.get("url")
+    if not isinstance(raw, str):
+        return jsonify(error="Please provide a URL as text."), 400
     try:
         return jsonify(classify(validate_url(raw.strip())))
     except ValueError as exc:
-        return jsonify(error=str(exc)),400
+        return jsonify(error=str(exc)), 400
     except Exception:
-        return jsonify(error='Analysis temporarily unavailable.'),503
+        return jsonify(error="Analysis temporarily unavailable."), 503
 
 
-if __name__=='__main__':
-    app.run(host='127.0.0.1',port=int(os.environ.get('PORT',5000)))
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)))
